@@ -299,16 +299,11 @@ export class FetchHttpTransport implements AppBusHttpTransport {
     meta: TransportRequestMeta,
     isMutation: boolean,
   ): Promise<T> {
-    const text = await response.text().catch((err) => {
-      throw new BusError({
-        code: 'CONNECTION_LOST',
-        message: 'Failed to read HTTP response body',
-        outcome: isMutation ? 'unknown' : 'failed',
-        requestId: meta.requestId,
-        operationId: meta.operationId,
-        cause: err,
-      });
-    });
+    if (response.ok && !isMutation && response.headers.get('content-type') === 'application/octet-stream') {
+      const data = await this.readResponseBody(response.arrayBuffer(), meta, false);
+      return {data, mimeType: response.headers.get('x-appbus-binary-mime-type') ?? undefined} as T;
+    }
+    const text = await this.readResponseBody(response.text(), meta, isMutation);
 
     if (response.ok) {
       return (text.length > 0 ? this.safeJsonParse(text, meta, isMutation) : undefined) as T;
@@ -335,6 +330,20 @@ export class FetchHttpTransport implements AppBusHttpTransport {
       requestId: meta.requestId,
       operationId: meta.operationId,
     });
+  }
+
+  private async readResponseBody<T>(read: Promise<T>, meta: TransportRequestMeta, isMutation: boolean): Promise<T> {
+    try {return await read;}
+    catch (err) {
+      throw new BusError({
+        code: 'CONNECTION_LOST',
+        message: 'Failed to read HTTP response body',
+        outcome: isMutation ? 'unknown' : 'failed',
+        requestId: meta.requestId,
+        operationId: meta.operationId,
+        cause: err,
+      });
+    }
   }
 
   private safeJsonParse(text: string, meta: TransportRequestMeta, isMutation: boolean): unknown {

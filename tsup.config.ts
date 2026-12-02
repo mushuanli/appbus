@@ -12,7 +12,8 @@ export default defineConfig({
   sourcemap: true,
   clean: true,
   target: 'es2022',
-  splitting: false,
+  // Published subpaths share runtime types such as BusError within each module format.
+  splitting: true,
   treeshake: true,
   external: ['node:http', 'node:crypto'],
 });
