@@ -1,5 +1,5 @@
 {
-  "name": "appbus",
+  "name": "@nestos/appbus",
   "version": "0.1.0",
   "description": "Embedded application communication SDK for reliable queries, durable commands, event subscriptions, and dedicated streams.",
   "type": "module",
@@ -34,6 +34,7 @@
     }
   },
   "publishConfig": {
+    "access": "public",
     "exports": {
       ".": {
         "types": "./dist/index.d.ts",

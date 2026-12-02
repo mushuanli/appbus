@@ -6,9 +6,9 @@ AppBus unifies **Control Plane** (stateless queries & durable commands), **Event
 
 ## Package Exports
 
-- `appbus/core` — Browser-safe contracts, runtime schema interface, error codes/severity, request context, retry & idempotency policies, UUID v4 utility (never calls `crypto.randomUUID()`).
-- `appbus/client` — Browser-safe `createAppBusClient`, query/command executors, `SubscriptionManager`, `DedicatedAppStream`, `ConnectionSupervisor`, `ResyncCoordinator`, `SseParser`, `FetchHttpTransport`, `PollingScheduler`, `FakeTransport`.
-- `appbus/server` — `AppBusServerRouter`, `EventStreamSession`, `DedicatedStreamSession`, hexagonal ports (`OperationStore`, `EventSourcePort`, `StreamSourcePort`, `Authorizer`), and in-memory reference implementations (`InMemoryOperationStore`, `InMemoryEventHub`, `InMemoryTerminalSource`).
+- `@nestos/appbus/core` — Browser-safe contracts, runtime schema interface, error codes/severity, request context, retry & idempotency policies, UUID v4 utility (never calls `crypto.randomUUID()`).
+- `@nestos/appbus/client` — Browser-safe `createAppBusClient`, query/command executors, `SubscriptionManager`, `DedicatedAppStream`, `ConnectionSupervisor`, `ResyncCoordinator`, `SseParser`, `FetchHttpTransport`, `PollingScheduler`, `FakeTransport`.
+- `@nestos/appbus/server` — `AppBusServerRouter`, `EventStreamSession`, `DedicatedStreamSession`, hexagonal ports (`OperationStore`, `EventSourcePort`, `StreamSourcePort`, `Authorizer`), and in-memory reference implementations (`InMemoryOperationStore`, `InMemoryEventHub`, `InMemoryTerminalSource`).
 
 ## Core Invariants
 
@@ -21,7 +21,7 @@ AppBus unifies **Control Plane** (stateless queries & durable commands), **Event
 ## Commands
 
 ```bash
-pnpm --filter appbus typecheck
-pnpm --filter appbus test
-pnpm --filter appbus build
+pnpm --filter @nestos/appbus typecheck
+pnpm --filter @nestos/appbus test
+pnpm --filter @nestos/appbus build
 ```
