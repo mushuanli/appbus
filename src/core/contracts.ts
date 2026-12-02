@@ -159,6 +159,7 @@ export interface ResyncFrame {
   reason: ResyncReason;
   scopes: string[];
   streamEpoch?: string;
+  snapshotCursor?: Cursor;
 }
 
 export interface Snapshot<T = unknown> {

@@ -223,6 +223,7 @@ export class SubscriptionManager<C extends Contract> {
     const batch = await this.options.transport.pollEvents(
       {
         after: this.cursorTracker.getAppliedCursor(),
+        streamEpoch: this.cursorTracker.getStreamEpoch(),
         scopes: this.collectActiveScopes(),
         waitMs: 0,
       },
@@ -263,15 +264,14 @@ export class SubscriptionManager<C extends Contract> {
     }
     const typedEvent: EventEnvelope = { ...event, payload: validatedPayload };
 
-    let allHandlersSucceeded = true;
+    let handlerError: BusError | undefined;
     for (const entry of this.entries.values()) {
       if (entry.topic !== event.type) continue;
       if (entry.scopes && entry.scopes.size > 0 && !entry.scopes.has(event.scope)) continue;
       try {
         await entry.handler(typedEvent);
       } catch (err) {
-        allHandlersSucceeded = false;
-        const busErr = toBusError(err);
+        const busErr = handlerError ??= toBusError(err);
         entry.onError?.(busErr);
         emitLog(this.options.logger, 'error', 'bus.events.handler_error', {
           scope: event.scope,
@@ -281,27 +281,30 @@ export class SubscriptionManager<C extends Contract> {
       }
     }
 
-    // Only advance applied cursor after handlers finish successfully.
-    if (allHandlersSucceeded) {
-      this.cursorTracker.markApplied({
-        eventId: event.eventId,
-        cursor: event.cursor,
-        streamEpoch: event.streamEpoch,
-        scope: event.scope,
-        revision: event.revision,
-      });
-    }
+    if (handlerError) throw handlerError;
+    this.cursorTracker.markApplied({
+      eventId: event.eventId, cursor: event.cursor, streamEpoch: event.streamEpoch,
+      scope: event.scope, revision: event.revision,
+    });
   }
 
   private async dispatchResync(frame: ResyncFrame): Promise<void> {
     this.options.metrics?.incCounter('bus_resync_total', { reason: frame.reason });
     for (const entry of this.entries.values()) {
       if (!entry.onResync) continue;
+      if (entry.scopes && !frame.scopes.includes('*') && !frame.scopes.some(scope => entry.scopes!.has(scope))) continue;
       try {
         await entry.onResync(frame);
       } catch (err) {
-        entry.onError?.(toBusError(err));
+        const error = toBusError(err);
+        entry.onError?.(error);
+        throw error;
       }
+    }
+    if (frame.snapshotCursor !== undefined && frame.streamEpoch) {
+      this.cursorTracker.applySnapshotBoundary({
+        scope: '*', revision: 0, snapshotCursor: frame.snapshotCursor, streamEpoch: frame.streamEpoch,
+      });
     }
   }
 
@@ -311,6 +314,8 @@ export class SubscriptionManager<C extends Contract> {
     const qs = new URLSearchParams();
     const after = this.cursorTracker.getAppliedCursor();
     if (after) qs.set('after', after);
+    const epoch = this.cursorTracker.getStreamEpoch();
+    if (epoch) qs.set('epoch', epoch);
     const scopes = this.collectActiveScopes();
     if (scopes && scopes.length > 0) qs.set('scopes', scopes.join(','));
     const q = qs.toString();

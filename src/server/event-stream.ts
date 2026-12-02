@@ -1,6 +1,6 @@
 /**
- * Server-side SSE Event Stream with per-subscriber bounded priority/coalescing queue,
- * replay-to-live handoff without gaps, heartbeat comments, and write(false)/drain backpressure.
+ * Server-side SSE Event Stream with a bounded per-subscriber queue,
+ * ordered replay-to-live handoff, heartbeat comments, and write(false)/drain backpressure.
  */
 
 import { Cursor, EventEnvelope, ResyncFrame } from '../core/contracts.js';
@@ -20,6 +20,7 @@ export interface EventStreamSessionOptions {
   auth: AuthContext;
   sink: SseWritableSink;
   after?: Cursor;
+  streamEpoch?: string;
   scopes?: string[];
   heartbeatIntervalMs?: number;
   maxQueueItems?: number;
@@ -43,6 +44,8 @@ export class EventStreamSession {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
   private waitingForDrain = false;
+  private resumeReplay?: () => void;
+  private replaying = true;
   private closed = false;
 
   private readonly heartbeatIntervalMs: number;
@@ -58,57 +61,60 @@ export class EventStreamSession {
   }
 
   async start(): Promise<void> {
-    if (this.closed) return;
-
-    // Register live subscription BEFORE reading replay journal so no events are lost in handoff.
-    const liveBuffer: EventEnvelope[] = [];
-    let replaying = true;
-
-    this.unsubscribeLive = this.options.eventSource.subscribeLive(
+    if (this.closed || this.unsubscribeLive) return;
+    const source = this.options.eventSource;
+    const epoch = source.getStreamEpoch();
+    // Register first, then capture the high-water mark in the same turn.
+    this.unsubscribeLive = source.subscribeLive(
       { auth: this.options.auth, scopes: this.options.scopes },
-      (ev) => {
-        if (this.closed) return;
-        if (replaying) {
-          liveBuffer.push(ev);
-        } else {
-          this.enqueueEvent(ev);
-        }
-      },
+      event => event.streamEpoch === epoch ? this.enqueueEvent(event) : this.close(),
     );
-
-    const replay = await this.options.eventSource.readAfter({
-      auth: this.options.auth,
-      after: this.options.after,
-      scopes: this.options.scopes,
-    });
-
+    try {
+      await this.replay(epoch, source.getReplayBoundary?.());
+    } catch (error) {
+      this.close();
+      throw error;
+    }
     if (this.closed) return;
-
-    if (replay.resync) {
-      this.queue.enqueueControl(replay.resync);
-    } else {
-      for (const ev of replay.events) {
-        this.seenIds.add(ev.eventId);
-        this.enqueueEvent(ev);
-      }
-    }
-
-    replaying = false;
-    for (const ev of liveBuffer) {
-      if (!this.seenIds.has(ev.eventId)) {
-        this.seenIds.add(ev.eventId);
-        this.enqueueEvent(ev);
-      }
-    }
-    this.seenIds.clear();
-
-    this.heartbeatTimer = setInterval(() => {
-      if (!this.closed && !this.waitingForDrain) {
-        this.writeWithBackpressure(': heartbeat\n\n');
-      }
-    }, this.heartbeatIntervalMs);
-
+    this.replaying = false;
     this.flush();
+    if (this.closed) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.closed && !this.waitingForDrain) this.writeWithBackpressure(': heartbeat\n\n');
+    }, this.heartbeatIntervalMs);
+  }
+
+  private async replay(epoch: string, through?: Cursor): Promise<void> {
+    const {eventSource, auth, scopes} = this.options;
+    let after = this.options.after;
+    while (!this.closed) {
+      const page = await eventSource.readAfter({
+        auth, scopes, after, through, streamEpoch: this.options.streamEpoch ?? epoch,
+      });
+      if (this.closed) return;
+      if (page.resync) {
+        this.queue.clear();
+        const snapshotCursor = eventSource.getReplayBoundary?.() ?? page.resync.snapshotCursor;
+        this.writeWithBackpressure(formatSseData('resync', {...page.resync, snapshotCursor}));
+        return;
+      }
+      for (const event of page.events) {
+        if (!await this.writeReplayEvent(event, through)) return;
+      }
+      if (!page.hasMore) return;
+      if (!page.nextCursor || page.nextCursor === after) {
+        throw new Error('Event replay cursor did not advance');
+      }
+      after = page.nextCursor;
+    }
+  }
+
+  private async writeReplayEvent(event: EventEnvelope, through?: Cursor): Promise<boolean> {
+    if (through === undefined) this.seenIds.add(event.eventId);
+    if (!this.writeWithBackpressure(formatSseData('message', event, event.cursor)) && this.waitingForDrain && !this.closed) {
+      await new Promise<void>(resolve => {this.resumeReplay = resolve;});
+    }
+    return !this.closed;
   }
 
   close(): void {
@@ -125,36 +131,41 @@ export class EventStreamSession {
     this.unsubscribeLive?.();
     this.unsubscribeLive = null;
     this.queue.clear();
+    this.resumeReplay?.();
+    this.resumeReplay = undefined;
     this.options.sink.end();
   }
 
   private enqueueEvent(event: EventEnvelope): void {
-    const res = this.queue.enqueueEvent(event, event.reliability);
+    // A single applied cursor requires FIFO delivery, including when a sink is stalled.
+    const res = this.queue.enqueueEvent(event, 'state_change');
     this.options.metrics?.setGauge('bus_queue_bytes', this.queue.bytes, { plane: 'events' });
     if (res.overflowed) {
-      // Queue overflow: clear stale non-control frames and emit resync; if sink is stalled, close stream.
+      if (this.waitingForDrain || this.replaying) {
+        this.close();
+        return;
+      }
       this.queue.clear();
+      const source = this.options.eventSource;
       const frame: ResyncFrame = {
         type: 'resync',
         reason: 'notification_overflow',
         scopes: this.options.scopes ?? ['*'],
-        streamEpoch: this.options.eventSource.getStreamEpoch(),
+        streamEpoch: source.getStreamEpoch(),
+        snapshotCursor: source.getReplayBoundary?.(),
       };
       this.queue.enqueueControl(frame);
-      if (this.waitingForDrain) {
-        this.close();
-        return;
-      }
     }
     this.flush();
   }
 
   private flush(): void {
-    if (this.closed || this.waitingForDrain) return;
+    if (this.closed || this.waitingForDrain || this.replaying) return;
 
     while (!this.closed) {
       const next = this.queue.dequeue();
-      if (!next) break;
+      if (!next) {this.seenIds.clear(); break;}
+      if (next.kind === 'event' && this.seenIds.delete(next.event.eventId)) continue;
       const chunk =
         next.kind === 'control'
           ? formatSseData('resync', next.frame)
@@ -190,6 +201,8 @@ export class EventStreamSession {
             this.drainTimer = null;
           }
           this.waitingForDrain = false;
+          this.resumeReplay?.();
+          this.resumeReplay = undefined;
           this.flush();
         });
       } else {

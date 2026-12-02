@@ -167,13 +167,17 @@ export interface EventReadResult {
   events: EventEnvelope[];
   resync?: ResyncFrame;
   nextCursor?: Cursor;
+  hasMore?: boolean;
 }
 
 export interface EventSourcePort {
   getStreamEpoch(): string;
+  getReplayBoundary?(): Cursor;
   readAfter(params: {
     auth: AuthContext;
     after?: Cursor;
+    through?: Cursor;
+    streamEpoch?: string;
     scopes?: string[];
     limit?: number;
   }): Promise<EventReadResult>;
@@ -212,6 +216,10 @@ export class InMemoryEventHub implements EventSourcePort {
 
   getStreamEpoch(): string {
     return this.streamEpoch;
+  }
+
+  getReplayBoundary(): Cursor {
+    return String(this.seq);
   }
 
   rotateEpoch(nextEpoch?: string): string {
@@ -265,52 +273,46 @@ export class InMemoryEventHub implements EventSourcePort {
   async readAfter(params: {
     auth: AuthContext;
     after?: Cursor;
+    through?: Cursor;
+    streamEpoch?: string;
     scopes?: string[];
     limit?: number;
   }): Promise<EventReadResult> {
-    const limit = params.limit ?? 256;
-    const scopeSet = params.scopes?.length ? new Set(params.scopes) : undefined;
-
-    if (params.after !== undefined && params.after !== '') {
-      const requested = Number(params.after);
-      if (!Number.isFinite(requested) || requested < 0 || requested > this.seq) {
-        return {
-          streamEpoch: this.streamEpoch,
-          events: [],
-          resync: {
-            type: 'resync',
-            reason: 'epoch_changed',
-            scopes: params.scopes ?? ['*'],
-            streamEpoch: this.streamEpoch,
-          },
-        };
-      }
-      if (requested > 0 && requested < this.oldestRetainedSeq - 1) {
-        return {
-          streamEpoch: this.streamEpoch,
-          events: [],
-          resync: {
-            type: 'resync',
-            reason: 'history_expired',
-            scopes: params.scopes ?? ['*'],
-            streamEpoch: this.streamEpoch,
-          },
-        };
-      }
+    const after = Number(params.after ?? 0);
+    const through = Number(params.through ?? this.seq);
+    const reason = this.replayFailure(after, through, params.streamEpoch);
+    if (reason) {
+      return {streamEpoch: this.streamEpoch, events: [], resync: {
+        type: 'resync', reason, scopes: params.scopes ?? ['*'],
+        streamEpoch: this.streamEpoch, snapshotCursor: this.getReplayBoundary(),
+      }};
     }
+    return this.readPage(params, after, through);
+  }
 
-    const afterNum = params.after ? Number(params.after) : 0;
+  private replayFailure(after: number, through: number, epoch?: string): ResyncFrame['reason'] | undefined {
+    if ((epoch && epoch !== this.streamEpoch) || !Number.isSafeInteger(after) || after < 0 ||
+        !Number.isSafeInteger(through) || after > through || through > this.seq) return 'epoch_changed';
+    if (after < this.oldestRetainedSeq - 1) return 'history_expired';
+  }
+
+  private readPage(params: Parameters<EventSourcePort['readAfter']>[0], after: number, through: number): EventReadResult {
+    const limit = Math.max(1, params.limit ?? 256);
+    const scopeSet = params.scopes?.length ? new Set(params.scopes) : undefined;
     const matched: EventEnvelope[] = [];
-    for (const ev of this.journal) {
-      if (Number(ev.cursor) <= afterNum) continue;
+    let hasMore = false;
+    const start = Math.max(0, after - this.oldestRetainedSeq + 1);
+    for (let index = start; index < this.journal.length; index++) {
+      const ev = this.journal[index];
+      if (Number(ev.cursor) > through) break;
       if (scopeSet && !scopeSet.has(ev.scope)) continue;
       if (!this.canAccessScope(params.auth, ev.scope)) continue;
+      if (matched.length === limit) { hasMore = true; break; }
       matched.push(ev);
-      if (matched.length >= limit) break;
     }
 
     const nextCursor = matched.length > 0 ? matched[matched.length - 1].cursor : params.after;
-    return { streamEpoch: this.streamEpoch, events: matched, nextCursor };
+    return { streamEpoch: this.streamEpoch, events: matched, nextCursor, hasMore };
   }
 
   subscribeLive(

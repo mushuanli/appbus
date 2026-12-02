@@ -361,6 +361,7 @@ export class AppBusServerRouter<C extends Contract> {
     const batch = await this.options.eventSource.readAfter({
       auth,
       after: req.query?.after,
+      streamEpoch: req.query?.epoch,
       scopes,
     });
     return this.json(200, requestId, batch);

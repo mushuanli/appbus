@@ -192,6 +192,51 @@ describe('Chaos & Fault-Injection Acceptance Matrix', () => {
     healthySession.close();
   });
 
+  it('resumes a same-account subscriber across replay pages before delivering live events', async () => {
+    const hub = new InMemoryEventHub();
+    const auth = {userId: 'same-account'};
+    const publish = (scope = 'board') => hub.publish({type: 'rooms.changed', scope, payload: {}});
+    const beforeDisconnect = publish();
+    const live: string[] = [];
+    const online = new EventStreamSession({
+      eventSource: hub, auth, after: beforeDisconnect.cursor, scopes: ['board'],
+      sink: {write: chunk => {live.push(JSON.parse(chunk.split('data: ')[1]).cursor); return true;}, end() {}},
+    });
+    await online.start();
+    const missed = Array.from({length: 300}, () => {publish('other-board'); return publish().cursor;});
+    const resumed: string[] = [];
+    let drain: (() => void) | undefined;
+    const reconnect = new EventStreamSession({
+      eventSource: hub, auth, after: beforeDisconnect.cursor, streamEpoch: beforeDisconnect.streamEpoch, scopes: ['board'],
+      sink: {
+        write: chunk => {resumed.push(JSON.parse(chunk.split('data: ')[1]).cursor); return resumed.length > 1;},
+        onceDrain: callback => {drain = callback;}, end() {},
+      },
+    });
+    try {
+      const starting = reconnect.start();
+      await Promise.resolve();
+      const duringReplay = publish().cursor;
+      expect(drain).toBeDefined();
+      drain!();
+      await starting;
+      expect(resumed).toEqual([...missed, duringReplay]);
+      reconnect.close();
+      const latest = publish().cursor;
+      expect(live).toEqual([...missed, duringReplay, latest]);
+      expect(resumed).not.toContain(latest);
+    } finally {reconnect.close(); online.close();}
+  });
+
+  it('uses the epoch to detect restart even when the old numeric cursor still exists', async () => {
+    const hub = new InMemoryEventHub({streamEpoch: 'first'});
+    const old = hub.publish({type: 'rooms.changed', scope: 'board', payload: {}});
+    hub.rotateEpoch('second');
+    hub.publish({type: 'rooms.changed', scope: 'board', payload: {}});
+    const page = await hub.readAfter({auth: {userId: 'same-account'}, after: old.cursor, streamEpoch: old.streamEpoch});
+    expect(page).toMatchObject({events: [], resync: {reason: 'epoch_changed', streamEpoch: 'second', snapshotCursor: '1'}});
+  });
+
   it('F07 & F19: Resync prevents version rollback (101 -> 100) and preserves local unsaved drafts', async () => {
     const tracker = new CursorTracker();
     let serverState = { value: 'v100', revision: 100 };

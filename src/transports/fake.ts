@@ -109,7 +109,7 @@ export class FakeTransport implements AppBusHttpTransport {
   }
 
   async pollEvents(
-    params: { after?: Cursor; scopes?: string[]; waitMs?: number },
+    params: { after?: Cursor; streamEpoch?: string; scopes?: string[]; waitMs?: number },
     _meta: TransportRequestMeta,
   ): Promise<EventBatchResponse> {
     await this.maybeDelay();

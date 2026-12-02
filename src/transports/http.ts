@@ -48,7 +48,7 @@ export interface AppBusHttpTransport {
   command<TOut>(method: string, input: unknown, meta: TransportRequestMeta): Promise<Operation<TOut>>;
   getOperation<TOut>(operationId: string, meta: TransportRequestMeta): Promise<Operation<TOut>>;
   pollEvents(
-    params: { after?: Cursor; scopes?: string[]; waitMs?: number },
+    params: { after?: Cursor; streamEpoch?: string; scopes?: string[]; waitMs?: number },
     meta: TransportRequestMeta,
   ): Promise<EventBatchResponse>;
   readStreamOutput(
@@ -170,11 +170,12 @@ export class FetchHttpTransport implements AppBusHttpTransport {
   }
 
   pollEvents(
-    params: { after?: Cursor; scopes?: string[]; waitMs?: number },
+    params: { after?: Cursor; streamEpoch?: string; scopes?: string[]; waitMs?: number },
     meta: TransportRequestMeta,
   ): Promise<EventBatchResponse> {
     const qs = new URLSearchParams();
     if (params.after) qs.set('after', params.after);
+    if (params.streamEpoch) qs.set('epoch', params.streamEpoch);
     if (params.scopes?.length) qs.set('scopes', params.scopes.join(','));
     if (params.waitMs !== undefined) qs.set('waitMs', String(params.waitMs));
     const queryStr = qs.toString();
@@ -309,11 +310,12 @@ export class FetchHttpTransport implements AppBusHttpTransport {
       });
     });
 
-    const parsed = text.length > 0 ? this.safeJsonParse(text, meta, isMutation) : undefined;
     if (response.ok) {
-      return parsed as T;
+      return (text.length > 0 ? this.safeJsonParse(text, meta, isMutation) : undefined) as T;
     }
 
+    let parsed: unknown;
+    try {parsed = JSON.parse(text);} catch { /* Proxies may send a non-JSON HTTP error. */ }
     const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
     const wireErr = parseWireError(parsed, response.status);
     if (wireErr) {
